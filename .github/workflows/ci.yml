@@ -1,6 +1,7 @@
-# Builds Axell De-Reverb on Linux (Ubuntu 24.04) and Windows (MSVC), runs the test suites and pluginval on both, renders a
-# fixed signal through the built VST3 on each (the independent AuditHost, as a DAW would load it) and checks Linux and
-# Windows sound the same. The Windows VST3 is kept as an artifact. Least privilege: read-only token, no secrets,
+# Builds Axell De-Reverb on Linux (Ubuntu 24.04), Windows (MSVC) and macOS (universal arm64 + x86_64), runs the test
+# suites and pluginval on each, renders a fixed signal through the built VST3 on each (the independent AuditHost, as a
+# DAW would load it) and checks all platforms sound the same. Windows and macOS VST3s are kept as artifacts. Least
+# privilege: read-only token, no secrets,
 # actions pinned to exact commits.
 name: CI
 on:
@@ -22,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022]
+        os: [ubuntu-24.04, windows-2022, macos-14]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
@@ -52,6 +53,18 @@ jobs:
           cmake -B build -G "Visual Studio 17 2022" -A x64
           cmake --build build --config Release --target AxellDeReverb_VST3 DrDspTests DrPluginTests DrAuditHost -- -m
           echo "BIN=build/Release" >> "$GITHUB_ENV"; echo "EXE=.exe" >> "$GITHUB_ENV"; echo "RUN=" >> "$GITHUB_ENV"
+      - name: Configure and build (macOS, universal arm64 + x86_64)
+        if: runner.os == 'macOS'
+        run: |
+          command -v ninja >/dev/null || brew install ninja
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          cmake --build build --target AxellDeReverb_VST3 DrDspTests DrPluginTests DrAuditHost -j4
+          # JUCE writes moduleinfo.json after its ad-hoc sign; re-sign so the bundle signature is valid on disk
+          codesign --force --deep --sign - "build/AxellDeReverb_artefacts/Release/VST3/Axell De-Reverb.vst3"
+          codesign --verify --strict "build/AxellDeReverb_artefacts/Release/VST3/Axell De-Reverb.vst3"
+          echo "BIN=build" >> "$GITHUB_ENV"; echo "EXE=" >> "$GITHUB_ENV"; echo "RUN=" >> "$GITHUB_ENV"
       - name: DSP suite
         run: |
           mkdir -p reports
@@ -100,10 +113,17 @@ jobs:
             curl -fsSL -o pluginval.zip "https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Windows.zip"
             echo "$(cat .github/pluginval-windows.sha256)  pluginval.zip" | sha256sum -c
             unzip -o pluginval.zip
+            PV="./pluginval.exe"
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            curl -fsSL -o pluginval.zip "https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_macOS.zip"
+            echo "$(cat .github/pluginval-macos.sha256)  pluginval.zip" | shasum -a 256 -c
+            unzip -o pluginval.zip
+            PV="./pluginval.app/Contents/MacOS/pluginval"
           else
             cp pv-fixed/pluginval ./pluginval
+            PV="./pluginval"
           fi
-          $RUN ./pluginval$EXE --strictness-level 10 --validate-in-process \
+          $RUN "$PV" --strictness-level 10 --validate-in-process \
             --validate "build/AxellDeReverb_artefacts/Release/VST3/Axell De-Reverb.vst3" 2>&1 | tee reports/pluginval-$RUNNER_OS.txt
       - name: Render the match signal through the built VST3
         run: |
@@ -140,6 +160,12 @@ jobs:
           name: AxellDeReverb-windows-vst3
           path: build/AxellDeReverb_artefacts/Release/VST3/
           retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'macOS'
+        with:
+          name: AxellDeReverb-macos-vst3
+          path: build/AxellDeReverb_artefacts/Release/VST3/
+          retention-days: 30
   linux-windows-match:
     needs: build-and-test
     runs-on: ubuntu-24.04
@@ -152,3 +178,5 @@ jobs:
           pattern: match-*
       - name: Linux and Windows renders match
         run: python3 tools/xplat.py compare match-Linux/default.f32 match-Windows/default.f32 -90
+      - name: Linux and macOS renders match
+        run: python3 tools/xplat.py compare match-Linux/default.f32 match-macOS/default.f32 -90
